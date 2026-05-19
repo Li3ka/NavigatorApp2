@@ -19,8 +19,8 @@ function RouteSelector() {
   
   const animationFrameRef = useRef(null);
   const lastTimeRef = useRef(0);
-  const remainingPathRef = useRef([]); // ОСТАВШИЙСЯ путь
-  const visitedPathRef = useRef([]);   // Пройденный путь
+  const remainingPathRef = useRef([]);
+  const visitedPathRef = useRef([]);
   
   const isAnimatingRef = useRef(false);
   const machinePositionRef = useRef(null);
@@ -29,6 +29,7 @@ function RouteSelector() {
   const currentWeightsRef = useRef({});
   const verticesCheckCounterRef = useRef(0);
   const waitUntilRef = useRef(0);
+  const isRecalculatingRef = useRef(false); // Защита от повторных вызовов
 
   useEffect(() => { isAnimatingRef.current = isAnimating; }, [isAnimating]);
   useEffect(() => { machinePositionRef.current = machinePosition; }, [machinePosition]);
@@ -38,6 +39,7 @@ function RouteSelector() {
 
   const ANIMATION_SPEED = 0.005; 
   const VERTEX_DELAY = 800;
+  const RECALCULATION_DELAY = 1500; // Доп. задержка во время пересчёта
 
   useEffect(() => {
     const loadGraph = async () => {
@@ -94,6 +96,7 @@ function RouteSelector() {
     stopAnimation();
     verticesCheckCounterRef.current = 0; 
     visitedPathRef.current = [];
+    remainingPathRef.current = [];
 
     try {
       const updatedEdges = graphData.edges.map(e => ({ ...e, weight: currentWeights[e.id] || e.weight }));
@@ -103,7 +106,7 @@ function RouteSelector() {
       if (res.success) {
         setResult({ path: res.path, distance: res.distance });
         setHighlightPath(res.path);
-        remainingPathRef.current = [...res.path]; // Копируем полный путь
+        remainingPathRef.current = [...res.path];
         console.log('🛣️ Путь найден:', res.path.join(' -> '));
       } else {
         setError('Маршрут не найден');
@@ -140,7 +143,6 @@ function RouteSelector() {
     cancelAnimationFrame(animationFrameRef.current);
   };
 
-  // Функция рандомизации трафика
   const randomizeTraffic = async () => {
     try {
       await fetch('http://127.0.0.1:8000/api/randomize_congestion/', { method: 'POST' });
@@ -154,48 +156,62 @@ function RouteSelector() {
     }
   };
 
+  // 🔧 ИСПРАВЛЕННАЯ ФУНКЦИЯ ПЕРЕСЧЁТА
   const checkAndUpdateRoute = async () => {
-    if (!isAnimatingRef.current || !machinePositionRef.current) return;
-    
-    console.log('🔄 Проверка пробок после 3 вершин...');
-    
-    // СНАЧАЛА рандомизируем трафик
-    await randomizeTraffic();
-    
-    const currentVertexId = machinePositionRef.current.from;
-    
-    const updatedEdges = graphDataRef.current.edges.map(e => ({ 
-      ...e, 
-      weight: currentWeightsRef.current[e.id] || e.weight 
-    }));
-    const updatedGraph = { ...graphDataRef.current, edges: updatedEdges };
+    if (!isAnimatingRef.current || isRecalculatingRef.current) return;
+    isRecalculatingRef.current = true;
 
-    console.log(`🔍 Пересчет пути от ${currentVertexId} до ${endPointRef.current}...`);
-    const newDijkstra = dijkstra(updatedGraph, currentVertexId, endPointRef.current);
-
-    if (newDijkstra.success) {
-      const newPath = newDijkstra.path;
+    try {
+      console.log('🔄 Проверка пробок после 3 вершин...');
       
-      // Сравниваем с оставшимся путем
-      const isPathChanged = JSON.stringify(newPath) !== JSON.stringify(remainingPathRef.current);
+      // Добавляем визуальную задержку, чтобы машинка "ждала" пересчёт
+      waitUntilRef.current = Date.now() + VERTEX_DELAY + RECALCULATION_DELAY;
+      
+      await randomizeTraffic();
 
-      if (isPathChanged) {
-        console.log('🚧 ПРОБКА! Путь изменен:', newPath.join(' -> '));
-        
-        // Обновляем оставшийся путь
-        remainingPathRef.current = newPath;
-        
-        // Обновляем визуальный путь: пройденный + оставшийся
-        const fullVisualPath = [...visitedPathRef.current, ...newPath.slice(1)];
-        setHighlightPath(fullVisualPath);
-        setResult(prev => prev ? { ...prev, path: fullVisualPath } : null);
-      } else {
-        console.log('✅ Маршрут остался прежним');
+      // 🔍 КРИТИЧЕСКАЯ ПРОВЕРКА: если анимация остановилась пока ждали ответ
+      if (!isAnimatingRef.current || !machinePositionRef.current || !graphDataRef.current || !endPointRef.current) {
+        console.log('⚠️ Анимация завершена во время пересчёта, отмена');
+        return;
       }
+
+      const currentVertexId = machinePositionRef.current.from;
+      const updatedEdges = graphDataRef.current.edges.map(e => ({ 
+        ...e, 
+        weight: currentWeightsRef.current[e.id] || e.weight 
+      }));
+      const updatedGraph = { ...graphDataRef.current, edges: updatedEdges };
+
+      console.log(`🔍 Пересчет пути от ${currentVertexId} до ${endPointRef.current}...`);
+      const newDijkstra = dijkstra(updatedGraph, currentVertexId, endPointRef.current);
+
+      if (newDijkstra.success) {
+        const newPath = newDijkstra.path;
+        
+        // Сравниваем с оставшимся путём
+        const remainingPath = remainingPathRef.current.slice(remainingPathRef.current.indexOf(currentVertexId));
+        const isPathChanged = JSON.stringify(newPath) !== JSON.stringify(remainingPath);
+
+        if (isPathChanged) {
+          console.log('🚧 ПРОБКА! Путь изменен:', newPath.join(' -> '));
+          
+          // ✅ ОБЕСПЕЧИВАЕМ НЕПРЕРЫВНОСТЬ: история + новый остаток (без дубля текущей точки)
+          remainingPathRef.current = newPath;
+          const fullVisualPath = [...visitedPathRef.current, ...newPath.slice(1)];
+          
+          setHighlightPath(fullVisualPath);
+          setResult(prev => prev ? { ...prev, path: fullVisualPath } : null);
+        } else {
+          console.log('✅ Маршрут остался прежним');
+        }
+      }
+    } catch (e) {
+      console.warn('Ошибка обновления', e);
+    } finally {
+      isRecalculatingRef.current = false;
     }
   };
 
-  // ИСПРАВЛЕННЫЙ АНИМАЦИОННЫЙ ЦИКЛ
   useEffect(() => {
     if (!isAnimating || !machinePosition || !graphData) return;
 
@@ -215,6 +231,7 @@ function RouteSelector() {
           return prev; 
         }
 
+        // Ждём, пока не истечёт время задержки (включая доп. время при пересчёте)
         if (currentTime < waitUntilRef.current) {
           return { ...prev, x: vTo.x, y: vTo.y, progress: 1 };
         }
@@ -223,41 +240,33 @@ function RouteSelector() {
         const x = vFrom.x + (vTo.x - vFrom.x) * newProgress;
         const y = vFrom.y + (vTo.y - vFrom.y) * newProgress;
 
-        // ДОЕХАЛИ ДО ВЕРШИНЫ
         if (newProgress >= 1 && prev.progress < 1) {
           const arrivedVertexId = prev.to;
           
-          // ДОБАВЛЯЕМ в историю
           visitedPathRef.current = [...visitedPathRef.current, arrivedVertexId];
           setVerticesPassed(p => p + 1);
           
-          // УБИРАЕМ первую вершину из оставшегося пути!
           remainingPathRef.current = remainingPathRef.current.slice(1);
           
-          // Обновляем подсветку
           const fullVisualPath = [...visitedPathRef.current, ...remainingPathRef.current];
           setHighlightPath(fullVisualPath);
           
           verticesCheckCounterRef.current += 1;
           
-          // Проверка пробок каждые 3 вершины
           if (verticesCheckCounterRef.current >= 3) {
             verticesCheckCounterRef.current = 0;
             checkAndUpdateRoute();
           }
 
-          // Проверяем, есть ли еще путь
           if (remainingPathRef.current.length < 2) {
             finishAnimation();
             return prev;
           }
 
           waitUntilRef.current = currentTime + VERTEX_DELAY;
-          
           return { ...prev, progress: 1, x: vTo.x, y: vTo.y };
         }
 
-        // Время ожидания прошло, двигаемся дальше
         if (newProgress >= 1 && currentTime >= waitUntilRef.current) {
           if (remainingPathRef.current.length < 2) {
             finishAnimation();
